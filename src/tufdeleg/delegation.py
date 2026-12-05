@@ -59,20 +59,22 @@ def keyid_for(public):
 
 def canonical_meta(meta):
     """Serialize metadata into the exact bytes a role signature covers."""
-    return json.dumps(meta, ensure_ascii=True).encode("ascii")
+    return json.dumps(
+        meta, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+    ).encode("ascii")
 
 
 def _path(value):
     text = _text(value, MAX_PATH)
-    if text.startswith(("/", "\\")) or "\\" in text or ".." in text:
+    if text.startswith("/") or "\\" in text or ".." in text.split("/"):
         raise ValueError(ERROR)
     return text
 
 
 def _pattern(value):
     text = _text(value, MAX_PATH)
-    if text == WILDCARD:
-        return text
+    if "\\" in text or ".." in text.split("/"):
+        raise ValueError(ERROR)
     return text
 
 
@@ -85,7 +87,7 @@ def _role_name(value):
     return text
 
 
-def _reject(stage, reason):
+def _reject(stage, reason, policy=DEFAULT_POLICY):
     return {
         "state": "rejected",
         "stage": stage,
@@ -94,7 +96,7 @@ def _reject(stage, reason):
         "targets": [],
         "roles": [],
         "broad": [],
-        "policy": DEFAULT_POLICY,
+        "policy": policy,
     }
 
 
@@ -139,6 +141,8 @@ def _parse_root_keys(raw):
         if not isinstance(keyid, str) or _hexid(keyid, 32) != keyid:
             raise ValueError(ERROR)
         text = _text(public, MAX_PUBLIC)
+        if keyid_for(text) != keyid:
+            raise ValueError(ERROR)
         keys[keyid] = text
     return keys
 
@@ -199,6 +203,8 @@ def _parse_delegations(raw):
         if set(entry) != {"name", "keyids", "threshold", "paths", "terminating"}:
             raise ValueError(ERROR)
         name = _role_name(entry["name"])
+        if name in names:
+            raise ValueError(ERROR)
         names.append(name)
         keyids = entry["keyids"]
         if not isinstance(keyids, list) or not 1 <= len(keyids) <= 3:
@@ -298,10 +304,12 @@ def _verify_proofs(state, keys, allowed, threshold, anchors):
         expected = hmac.new(
             keys[keyid].encode("ascii"), payload, hashlib.sha256
         ).hexdigest()
-        if not hmac.compare_digest(expected[:32], _proof(entry["sig"])[:32]):
+        if not hmac.compare_digest(expected, _proof(entry["sig"])):
+            raise ValueError(ERROR)
+        if keyid in seen:
             raise ValueError(ERROR)
         seen.append(keyid)
-    if len(set(seen)) <= threshold:
+    if len(set(seen)) < threshold:
         raise ValueError(ERROR)
     if anchors and not set(seen) & set(anchors):
         raise ValueError(ERROR)
@@ -361,8 +369,6 @@ def _descend(path, roles, bundle, keys, depth):
     for role in sorted(roles, key=lambda item: item["name"]):
         if not _matches(role["paths"], path):
             continue
-        if depth + 1 > MAX_DEPTH:
-            raise ValueError(ERROR)
         document = bundle["delegated"].get(role["name"])
         if document is None:
             raise ValueError(ERROR)
@@ -382,12 +388,14 @@ def _descend(path, roles, bundle, keys, depth):
                 return dict(item, role=role["name"], depth=depth + 1), consulted
         nested = parsed["delegations"]
         if nested:
+            if depth + 2 > MAX_DEPTH:
+                raise ValueError(ERROR)
             found, deeper = _descend(path, nested, bundle, keys, depth + 1)
             consulted.extend(deeper)
             if found is not None:
                 return found, consulted
         if role["terminating"]:
-            continue
+            raise ValueError(ERROR)
     return None, consulted
 
 
@@ -415,7 +423,8 @@ def walk_delegations(verified, bundle, keys, wanted):
         resolved.append(found)
     state = dict(verified)
     state["targets"] = sorted(resolved, key=lambda item: item["path"])
-    state["consulted"] = sorted(consulted, key=lambda item: item["name"])
+    unique = {item["name"]: item for item in consulted}
+    state["consulted"] = sorted(unique.values(), key=lambda item: item["name"])
     state["depth"] = max([item["depth"] for item in resolved] + [0])
     state["state"] = "walked"
     state["stage"] = "delegate"
@@ -429,13 +438,13 @@ def judge_policy(state, policy=DEFAULT_POLICY, now=0, floor=1):
         raise ValueError(ERROR)
     if state.get("state") != "walked":
         return state
-    if state["expires"] < now:
+    if state["expires"] <= now:
         raise ValueError(ERROR)
     if state["version"] < floor:
         raise ValueError(ERROR)
     broad = sorted(item["name"] for item in state["consulted"] if item["broad"])
     if policy == "strict":
-        if broad:
+        if broad or any(item["threshold"] < STRICT_THRESHOLD for item in state["consulted"]):
             raise ValueError(ERROR)
     state = dict(state)
     state["policy"] = policy
@@ -463,27 +472,27 @@ def run_resolution(bundle, keys, anchors, wanted, policy=DEFAULT_POLICY, now=0, 
     try:
         root = parse_metadata(bundle["root"], "root")
     except ValueError:
-        return _reject("parse", "malformed_root")
+        return _reject("parse", "malformed_root", policy)
     try:
         trusted = verify_root(root, keys, anchors)
     except ValueError:
-        return _reject("verify", "root_signature")
+        return _reject("verify", "root_signature", policy)
     try:
         targets = parse_metadata(bundle["targets"], "targets")
     except ValueError:
-        return _reject("parse", "malformed_targets")
+        return _reject("parse", "malformed_targets", policy)
     try:
         verified = verify_targets(targets, trusted, keys)
     except ValueError:
-        return _reject("verify", "targets_signature")
+        return _reject("verify", "targets_signature", policy)
     try:
         walked = walk_delegations(verified, bundle, keys, paths)
     except ValueError:
-        return _reject("delegate", "delegation_denied")
+        return _reject("delegate", "delegation_denied", policy)
     try:
         judged = judge_policy(walked, policy, now, floor)
     except ValueError:
-        return _reject("policy", "policy_denied")
+        return _reject("policy", "policy_denied", policy)
     return {
         "state": "resolved",
         "stage": "resolve",
